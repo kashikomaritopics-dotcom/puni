@@ -1,0 +1,510 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ぷにぷにツール 軽量版</title>
+  <style>
+    body {
+      margin: 0;
+      background: #111;
+      color: #eee;
+      font-family: sans-serif;
+    }
+
+    .toolbar {
+      padding: 10px;
+      background: #222;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+
+    label {
+      display: inline-flex;
+      gap: 6px;
+      align-items: center;
+      font-size: 14px;
+    }
+
+    select,
+    button,
+    input[type="file"] {
+      font-size: 14px;
+    }
+
+    input[type="range"] {
+      width: 110px;
+    }
+
+    canvas {
+      display: block;
+      margin: auto;
+      cursor: crosshair;
+      touch-action: none;
+      max-width: 100vw;
+      height: auto;
+    }
+
+    canvas.dragging {
+      cursor: grabbing;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <input type="file" id="fileInput" accept="image/*" />
+
+    <select id="mode">
+      <option value="push">ムニっと</option>
+      <option value="pinch">つまむ</option>
+      <option value="paint">柔らかさ編集</option>
+    </select>
+
+    <label>半径 <input type="range" id="radius" min="10" max="200" value="60" /></label>
+    <label>強さ <input type="range" id="power" min="0.1" max="1.5" step="0.1" value="0.6" /></label>
+    <label>反発 <input type="range" id="bounce" min="0" max="1" step="0.05" value="0.15" /></label>
+
+    <label><input type="checkbox" id="gridToggle" /> 線表示</label>
+    <label><input type="checkbox" id="maskView" /> マスク表示</label>
+
+    <button id="resetBtn" type="button">リセット</button>
+    <button id="clearMaskBtn" type="button">マスク消去</button>
+  </div>
+
+  <canvas id="c"></canvas>
+
+  <script>
+    const canvas = document.getElementById("c");
+    const ctx = canvas.getContext("2d");
+
+    const fileInput = document.getElementById("fileInput");
+    const modeInput = document.getElementById("mode");
+    const radiusInput = document.getElementById("radius");
+    const powerInput = document.getElementById("power");
+    const bounceInput = document.getElementById("bounce");
+    const gridToggleInput = document.getElementById("gridToggle");
+    const maskViewInput = document.getElementById("maskView");
+    const resetBtn = document.getElementById("resetBtn");
+    const clearMaskBtn = document.getElementById("clearMaskBtn");
+
+    let img = null;
+
+    let points = [];
+    let base = [];
+    let vel = [];
+    let mask = [];
+
+    // ★ 軽量化ポイント
+    let cols = 10;
+    let rows = 10;
+
+    let cellW = 0;
+    let cellH = 0;
+
+    let dragging = false;
+    let last = null;
+    let grabPoints = [];
+    let activePointerId = null;
+    let grabbedIndexSet = null;
+
+    fileInput.addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const newImg = new Image();
+        newImg.onload = () => {
+          img = newImg;
+          canvas.width = img.width;
+          canvas.height = img.height;
+          buildMesh();
+        };
+        newImg.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    resetBtn.addEventListener("click", () => {
+      if (!img) return;
+      buildMesh();
+    });
+
+    clearMaskBtn.addEventListener("click", () => {
+      if (!img) return;
+      mask.fill(0);
+    });
+
+    function buildMesh() {
+      points = [];
+      base = [];
+      vel = [];
+      mask = [];
+      grabPoints = [];
+      grabbedIndexSet = null;
+
+      cellW = canvas.width / cols;
+      cellH = canvas.height / rows;
+
+      for (let y = 0; y <= rows; y++) {
+        for (let x = 0; x <= cols; x++) {
+          const px = x * cellW;
+          const py = y * cellH;
+          points.push({ x: px, y: py });
+          base.push({ x: px, y: py });
+          vel.push({ x: 0, y: 0 });
+          mask.push(0);
+        }
+      }
+    }
+
+    function idx(x, y) {
+      return y * (cols + 1) + x;
+    }
+
+    function currentMode() {
+      return modeInput.value;
+    }
+
+    function radiusValue() {
+      return Number(radiusInput.value);
+    }
+
+    function powerValue() {
+      return Number(powerInput.value);
+    }
+
+    function bounceValue() {
+      return Number(bounceInput.value);
+    }
+
+    function getMouse(e) {
+      const r = canvas.getBoundingClientRect();
+      return {
+        x: (e.clientX - r.left) * (canvas.width / r.width),
+        y: (e.clientY - r.top) * (canvas.height / r.height),
+      };
+    }
+
+    canvas.addEventListener("pointerdown", (e) => {
+      if (!img) return;
+
+      activePointerId = e.pointerId;
+      dragging = true;
+      last = getMouse(e);
+      grabPoints = [];
+      grabbedIndexSet = null;
+
+      canvas.setPointerCapture(e.pointerId);
+      canvas.classList.add("dragging");
+
+      if (currentMode() === "pinch") {
+        updateGrab(last.x, last.y);
+      } else if (currentMode() === "paint") {
+        paintMask(last.x, last.y);
+      }
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      if (!img || !dragging) return;
+      if (e.pointerId !== activePointerId) return;
+
+      const m = getMouse(e);
+      const dx = m.x - last.x;
+      const dy = m.y - last.y;
+
+      if (currentMode() === "paint") {
+        paintMask(m.x, m.y);
+      } else if (currentMode() === "push") {
+        deformPush(m.x, m.y, dx, dy);
+        deformHold(m.x, m.y);
+      } else if (currentMode() === "pinch") {
+        deformPinch(m.x, m.y);
+      }
+
+      last = m;
+    });
+
+    canvas.addEventListener("pointerup", endPointer);
+    canvas.addEventListener("pointercancel", endPointer);
+    canvas.addEventListener("pointerleave", endPointer);
+
+    function endPointer(e) {
+      if (e.pointerId !== activePointerId) return;
+
+      dragging = false;
+      activePointerId = null;
+      grabPoints = [];
+      grabbedIndexSet = null;
+      canvas.classList.remove("dragging");
+    }
+
+    function paintMask(mx, my) {
+      const r = radiusValue();
+
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i];
+        const d = Math.hypot(p.x - mx, p.y - my);
+        if (d < r) {
+          mask[i] = 1;
+        }
+      }
+    }
+
+    function updateGrab(mx, my) {
+      grabPoints = [];
+      const r = Math.max(18, radiusValue() * 0.55);
+
+      for (let i = 0; i < points.length; i++) {
+        const p = points[i];
+        const d = Math.hypot(p.x - mx, p.y - my);
+        if (d < r && mask[i] === 1) {
+          grabPoints.push({
+            i,
+            baseDX: p.x - mx,
+            baseDY: p.y - my,
+            weight: Math.pow(1 - d / r, 2),
+          });
+        }
+      }
+
+      grabbedIndexSet = new Set(grabPoints.map(g => g.i));
+    }
+
+    function deformPush(mx, my, dx, dy) {
+      const r = radiusValue();
+      const pow = powerValue();
+
+      for (let i = 0; i < points.length; i++) {
+        if (mask[i] === 0) continue;
+
+        const p = points[i];
+        const dist = Math.hypot(p.x - mx, p.y - my);
+        if (dist > r) continue;
+
+        const t = 1 - dist / r;
+
+        p.x += dx * t * pow;
+        p.y += dy * t * pow;
+
+        vel[i].x += dx * t * 0.18;
+        vel[i].y += dy * t * 0.18;
+      }
+    }
+
+    function deformHold(mx, my) {
+      const r = radiusValue();
+
+      for (let i = 0; i < points.length; i++) {
+        if (mask[i] === 0) continue;
+
+        const p = points[i];
+        const dist = Math.hypot(p.x - mx, p.y - my);
+        if (dist > r) continue;
+
+        const t = 1 - dist / r;
+
+        p.x -= (p.x - mx) * 0.035 * t;
+        p.y -= (p.y - my) * 0.035 * t;
+      }
+    }
+
+    function deformPinch(mx, my) {
+      if (grabPoints.length === 0) return;
+
+      for (let j = 0; j < grabPoints.length; j++) {
+        const g = grabPoints[j];
+        const i = g.i;
+
+        const targetX = mx + g.baseDX;
+        const targetY = my + g.baseDY;
+
+        points[i].x += (targetX - points[i].x) * 0.5 * g.weight;
+        points[i].y += (targetY - points[i].y) * 0.5 * g.weight;
+
+        vel[i].x = 0;
+        vel[i].y = 0;
+      }
+    }
+
+    function physics() {
+      if (!img) return;
+
+      const bounce = bounceValue();
+
+      for (let i = 0; i < points.length; i++) {
+        if (mask[i] === 0) continue;
+
+        if (
+          dragging &&
+          currentMode() === "pinch" &&
+          grabbedIndexSet &&
+          grabbedIndexSet.has(i)
+        ) {
+          continue;
+        }
+
+        const p = points[i];
+        const bx = base[i].x;
+        const by = base[i].y;
+
+        const ax = (bx - p.x) * 0.11;
+        const ay = (by - p.y) * 0.11;
+
+        vel[i].x += ax;
+        vel[i].y += ay;
+
+        vel[i].x *= 0.84;
+        vel[i].y *= 0.84;
+
+        vel[i].x += (bx - p.x) * bounce * 0.06;
+        vel[i].y += (by - p.y) * bounce * 0.06;
+
+        p.x += vel[i].x;
+        p.y += vel[i].y;
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!img) return;
+
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          drawTri(x, y);
+        }
+      }
+
+      if (gridToggleInput.checked) drawGrid();
+      if (maskViewInput.checked) drawMask();
+    }
+
+    function drawMask() {
+      ctx.save();
+      ctx.fillStyle = "rgba(0, 200, 255, 0.25)";
+      for (let i = 0; i < points.length; i++) {
+        if (mask[i]) {
+          const p = points[i];
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    function drawGrid() {
+      ctx.save();
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = 1;
+
+      for (let y = 0; y < rows; y++) {
+        for (let x = 0; x < cols; x++) {
+          const p0 = points[idx(x, y)];
+          const p1 = points[idx(x + 1, y)];
+          const p2 = points[idx(x, y + 1)];
+          const p3 = points[idx(x + 1, y + 1)];
+
+          ctx.beginPath();
+          ctx.moveTo(p0.x, p0.y);
+          ctx.lineTo(p1.x, p1.y);
+          ctx.lineTo(p3.x, p3.y);
+          ctx.lineTo(p2.x, p2.y);
+          ctx.closePath();
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    function drawTri(x, y) {
+      const p0 = points[idx(x, y)];
+      const p1 = points[idx(x + 1, y)];
+      const p2 = points[idx(x, y + 1)];
+      const p3 = points[idx(x + 1, y + 1)];
+
+      const sx = x * cellW;
+      const sy = y * cellH;
+
+      drawT(
+        sx, sy,
+        sx + cellW, sy,
+        sx, sy + cellH,
+        p0.x, p0.y,
+        p1.x, p1.y,
+        p2.x, p2.y
+      );
+
+      drawT(
+        sx + cellW, sy,
+        sx + cellW, sy + cellH,
+        sx, sy + cellH,
+        p1.x, p1.y,
+        p3.x, p3.y,
+        p2.x, p2.y
+      );
+    }
+
+    function drawT(sx0, sy0, sx1, sy1, sx2, sy2, dx0, dy0, dx1, dy1, dx2, dy2) {
+      ctx.save();
+
+      const expand = 1.0;
+      const cx = (dx0 + dx1 + dx2) / 3;
+      const cy = (dy0 + dy1 + dy2) / 3;
+
+      function expandPoint(x, y) {
+        const vx = x - cx;
+        const vy = y - cy;
+        const l = Math.hypot(vx, vy) || 1;
+        return {
+          x: x + (vx / l) * expand,
+          y: y + (vy / l) * expand,
+        };
+      }
+
+      const p0 = expandPoint(dx0, dy0);
+      const p1 = expandPoint(dx1, dy1);
+      const p2 = expandPoint(dx2, dy2);
+
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.lineTo(p2.x, p2.y);
+      ctx.closePath();
+      ctx.clip();
+
+      const denom = sx0 * (sy1 - sy2) + sx1 * (sy2 - sy0) + sx2 * (sy0 - sy1);
+      if (Math.abs(denom) < 1e-6) {
+        ctx.restore();
+        return;
+      }
+
+      const a = (dx0 * (sy1 - sy2) + dx1 * (sy2 - sy0) + dx2 * (sy0 - sy1)) / denom;
+      const b = (dy0 * (sy1 - sy2) + dy1 * (sy2 - sy0) + dy2 * (sy0 - sy1)) / denom;
+      const c = (dx0 * (sx2 - sx1) + dx1 * (sx0 - sx2) + dx2 * (sx1 - sx0)) / denom;
+      const d = (dy0 * (sx2 - sx1) + dy1 * (sx0 - sx2) + dy2 * (sx1 - sx0)) / denom;
+      const e = (dx0 * (sx1 * sy2 - sx2 * sy1) + dx1 * (sx2 * sy0 - sx0 * sy2) + dx2 * (sx0 * sy1 - sx1 * sy0)) / denom;
+      const f = (dy0 * (sx1 * sy2 - sx2 * sy1) + dy1 * (sx2 * sy0 - sx0 * sy2) + dy2 * (sx0 * sy1 - sx1 * sy0)) / denom;
+
+      ctx.setTransform(a, b, c, d, e, f);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+      ctx.restore();
+    }
+
+    function loop() {
+      physics();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    loop();
+  </script>
+</body>
+</html>
